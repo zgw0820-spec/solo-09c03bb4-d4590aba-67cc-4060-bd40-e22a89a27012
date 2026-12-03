@@ -338,3 +338,82 @@ code {
 /* scrollbars */
 .band-grid::-webkit-scrollbar, .event-log::-webkit-scrollbar, .wlog::-webkit-scrollbar { width: 8px; height: 8px; }
 .band-grid::-webkit-scrollbar-thumb, .event-log::-webkit-scrollbar-thumb, .wlog::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; }
+
+/* ---------------- offline package panel ---------------- */
+.offline-panel { border-top: 3px solid #7c3aed; }
+.offline-intro { margin: 0 0 12px; font-size: 13px; }
+.offline-intro code { font-size: 0.84em; }
+.offline-form {
+  display: grid;
+  grid-template-columns: auto 84px 1fr;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+}
+.offline-count-label { font-size: 13.5px; font-weight: 700; color: var(--ink); white-space: nowrap; }
+#offlineCount {
+  width: 84px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: 15px;
+  font-weight: 700;
+  font-family: ui-monospace, Menlo, monospace;
+  color: var(--ink);
+  background: #f8fafc;
+}
+#offlineCount:focus { outline: 2px solid rgba(124, 58, 237, 0.35); border-color: #7c3aed; }
+#packBtn { grid-column: 1 / -1; }
+.pkg-list { display: flex; flex-direction: column; gap: 10px; }
+.pkg-list:empty::before {
+  content: "还没有离线包。填好行带数后点「打包并下载离线包」。";
+  display: block;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  background: #f8fafc;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.pkg-card {
+  border: 1px solid var(--line);
+  border-left: 4px solid #7c3aed;
+  border-radius: 11px;
+  padding: 10px 12px;
+  background: #fbfaff;
+}
+.pkg-card.st-pending { border-left-color: #7c3aed; background: #faf5ff; }
+.pkg-card.st-accepted { border-left-color: var(--green); background: #f0fdf4; }
+.pkg-card.st-withdrawn { border-left-color: #94a3b8; background: #f8fafc; }
+.pkg-card.st-void { border-left-color: var(--red); background: #fef2f2; }
+.pkg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pkg-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  color: #4c1d95;
+  word-break: break-all;
+}
+.pkg-badge {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.pkg-badge.st-pending { background: #ede9fe; color: #6d28d9; }
+.pkg-badge.st-accepted { background: #dcfce7; color: #166534; }
+.pkg-badge.st-withdrawn { background: #e2e8f0; color: #475569; }
+.pkg-badge.st-void { background: #fee2e2; color: #991b1b; }
+.pkg-meta { margin: 6px 0 8px; font-size: 12px; color: var(--ink-soft); line-height: 1.55; }
+.pkg-meta .pkg-bands {
+  font-family: ui-monospace, Menlo, monospace;
+  color: #4c1d95;
+  word-break: break-all;
+}
+.pkg-card.st-accepted .pkg-meta .pkg-bands { color: #166534; }
+.pkg-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+.pkg-actions .btn { padding: 6px 11px; font-size: 12.5px; }
+.pkg-note { margin: 7px 0 0; font-size: 11.5px; color: var(--ink-soft); }
+.hidden { display: none !important; }

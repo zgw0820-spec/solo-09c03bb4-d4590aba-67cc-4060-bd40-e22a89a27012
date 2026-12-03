@@ -18,8 +18,10 @@
     "worker-1": "#3b82f6",
     "worker-2": "#f59e0b",
   };
+  const OFFLINE_OWNER_COLOR = "#7c3aed";
 
   function ownerColor(id) {
+    if (id && String(id).startsWith("offline-pkg:")) return OFFLINE_OWNER_COLOR;
     if (OWNER_COLORS[id]) return OWNER_COLORS[id];
     let h = 0;
     for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) % 360;
@@ -154,8 +156,14 @@
       const frac = b.state === "done" ? 1 : b.progress_rows / (b.row_end - b.row_start);
       chip.querySelector(".chip-bar i").style.width = `${Math.round(frac * 100)}%`;
       const stateText = { claimed: "已派工未开算", running: `计算中 ${b.progress_rows}/${b.row_end - b.row_start} 行`, done: "已完成" }[b.state];
+      const ownerLine = b.package_id
+        ? `离线包：${b.package_id}（包内行带只等断网结果）`
+        : `归属工作器：${b.owner}`;
+      const stateLine = b.package_id && b.state === "claimed"
+        ? "已打包，等待离线电脑回传"
+        : stateText;
       chip.title = `行带 #${b.index}（输出行 ${b.row_start}–${b.row_end - 1}）\n` +
-        `归属工作器：${b.owner}\n状态：${stateText}`;
+        `${ownerLine}\n状态：${stateLine}`;
     });
   }
 
@@ -289,6 +297,220 @@
     }
   }
 
+  // ----------------------------------------------------------- offline pack
+  const PKG_STATUS_TEXT = {
+    pending: "待回传",
+    accepted: "已收下",
+    withdrawn: "已撤回",
+    void: "已作废",
+  };
+  let offlineSig = "";
+  let offlineUploadPkg = null;
+
+  async function downloadPackageZip(pkg) {
+    const r = await fetch(pkg.download_url, { method: "GET" });
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { const d = await r.json(); msg = d.detail || msg; } catch (_) { /* non-json */ }
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `offline-package-${pkg.id}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  function pkgCardHtml(p) {
+    const status = PKG_STATUS_TEXT[p.status] || p.status;
+    const bands = (p.band_indices || []).map((i) => `#${i}`).join(", ");
+    let actions = "";
+    if (p.status === "pending") {
+      actions =
+        `<div class="pkg-actions">` +
+        `<button class="btn btn-neutral" type="button" data-act="download" data-pkg="${p.id}">⬇ 重新下载 ZIP</button>` +
+        `<button class="btn btn-primary" type="button" data-act="upload" data-pkg="${p.id}">📤 上传离线结果 JSON</button>` +
+        `<button class="btn btn-danger" type="button" data-act="withdraw" data-pkg="${p.id}">撤回包（包丢了）</button>` +
+        `</div>`;
+    } else if (p.status === "accepted") {
+      actions =
+        `<div class="pkg-actions"><a class="btn btn-neutral" href="${p.download_url}" ` +
+        `download="offline-package-${p.id}.zip">⬇ 再下载包</a></div>`;
+    }
+    let note = "";
+    if (p.status === "pending") {
+      note = `<p class="pkg-note">断网电脑解压后运行 <code>python compute_offline.py</code>，` +
+        `再把生成的 <code>offline-result-${p.id}.json</code> 通过上方按钮选回本页。</p>`;
+    } else if (p.status === "accepted") {
+      note = `<p class="pkg-note">整包已核对并一次收下${p.result_sha256 ? `（SHA-256 ${p.result_sha256.slice(0, 12)}…）` : ""}；同一份结果重复上传只计一次。</p>`;
+    } else if (p.status === "withdrawn") {
+      note = `<p class="pkg-note">已收回行带给在线工作器 <b>${p.reclaim_worker || "?"}</b> 接手；撤回后旧包迟交结果作废。</p>`;
+    } else if (p.status === "void") {
+      note = `<p class="pkg-note">任务已重置，该旧包作废，迟交结果不予收下。</p>`;
+    }
+    return `<div class="pkg-card st-${p.status}" data-pkg-id="${p.id}">
+      <div class="pkg-head">
+        <span class="pkg-id" title="${p.id}">📦 ${p.id}</span>
+        <span class="pkg-badge st-${p.status}">${status}</span>
+      </div>
+      <div class="pkg-meta">
+        行带 ${p.count} 个：<span class="pkg-bands">[${bands}]</span><br/>
+        创建于 ${fmtTime(p.created_at)}` +
+        (p.accepted_at ? ` · 收下于 ${fmtTime(p.accepted_at)}` : "") +
+        (p.withdrawn_at ? ` · 撤回于 ${fmtTime(p.withdrawn_at)}` : "") +
+        (p.voided_at ? ` · 作废于 ${fmtTime(p.voided_at)}` : "") +
+      `</div>${actions}${note}
+    </div>`;
+  }
+
+  function renderOffline(s) {
+    $("#offlineAvailable").textContent =
+      `可打包未开算：${s.offline_available ?? 0} 个（每包 1～8）`;
+    const pkgs = s.offline_packages || [];
+    const pending = pkgs.filter((p) => p.status === "pending");
+    const pill = $("#offlinePill");
+    if (pending.length) {
+      pill.className = "pill pill-run small";
+      pill.textContent = `待回传 1 包 · ${pending[0].id}`;
+    } else {
+      pill.className = "pill pill-muted small";
+      pill.textContent = pkgs.length ? `无待回传包（历史 ${pkgs.length}）` : "无待回传包";
+    }
+    const list = $("#offlinePkgList");
+    const sig = JSON.stringify(pkgs.map((p) => [
+      p.id, p.status, p.result_sha256, p.reclaim_worker,
+      p.accepted_at, p.withdrawn_at, p.voided_at,
+    ]));
+    if (sig !== offlineSig) {
+      offlineSig = sig;
+      list.innerHTML = pkgs.map(pkgCardHtml).join("");
+    }
+  }
+
+  async function packOffline() {
+    const input = $("#offlineCount");
+    const n = Number(input.value);
+    if (!Number.isInteger(n) || n < 1 || n > 8) {
+      showBanner("行带数必须是 1～8 的整数。", "error", true);
+      input.focus();
+      return;
+    }
+    const btn = $("#packBtn");
+    btn.disabled = true;
+    btn.textContent = "正在打包…";
+    try {
+      const r = await api(`/api/jobs/${encodeURIComponent(JOB)}/offline-packages`, {
+        method: "POST", body: { count: n },
+      });
+      const pkg = r.package;
+      showBanner(
+        `离线包 ${pkg.id} 已打包（${pkg.count} 个行带 [#${pkg.band_indices.join(", #")}]），` +
+        "ZIP 开始下载；在断网电脑解压后运行 python compute_offline.py。",
+        "success", true,
+      );
+      try {
+        await downloadPackageZip(pkg);
+      } catch (e) {
+        showBanner(`包已创建但 ZIP 下载失败：${e.message}；可在下方包卡片点「重新下载 ZIP」。`, "error", true);
+      }
+      await refresh();
+    } catch (e) {
+      showBanner(`打包失败：${e.message}`, "error", true);
+    } finally {
+      btn.textContent = "打包并下载离线包";
+      btn.disabled = false;
+    }
+  }
+
+  $("#packBtn").addEventListener("click", packOffline);
+
+  $("#offlinePkgList").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-act]");
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const pid = btn.dataset.pkg;
+    const pkg = (state?.offline_packages || []).find((p) => p.id === pid);
+    if (!pkg) { await refresh(); return; }
+    if (act === "download") {
+      try {
+        await downloadPackageZip(pkg);
+      } catch (e) {
+        showBanner(`下载失败：${e.message}`, "error", true);
+      }
+    } else if (act === "upload") {
+      offlineUploadPkg = pid;
+      const fileInput = $("#offlineResultFile");
+      fileInput.value = "";
+      fileInput.click();
+    } else if (act === "withdraw") {
+      const ok = window.confirm(
+        `撤回离线包 ${pid}？\n\n` +
+        `· 包丢失或不再使用时可撤回；\n` +
+        `· 只有存在同任务在线工作器能接手时，包内 ${pkg.count} 个行带才会收回在线分工；\n` +
+        `· 若没有在线工作器，撤回会被 409 拒绝，包保持待回传；\n` +
+        `· 撤回成功后，旧包即使迟交结果也一律作废。`,
+      );
+      if (!ok) return;
+      btn.disabled = true;
+      try {
+        const r = await api(pkg.withdraw_url, { method: "POST", body: {} });
+        showBanner(
+          `离线包 ${pid} 已撤回：${r.reclaimed?.length ?? 0} 个行带已收回工作器 ${r.target} 接手；旧包迟交将作废。`,
+          "success", true,
+        );
+        await refresh();
+      } catch (e) {
+        if (e.status === 409) {
+          showBanner(`撤回被拒绝（${e.code || "CONFLICT"}）：${e.message}`, "error", true);
+        } else {
+          showBanner(`撤回失败：${e.message}`, "error", true);
+        }
+        btn.disabled = false;
+      }
+    }
+  });
+
+  $("#offlineResultFile").addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    const pid = offlineUploadPkg;
+    if (!file || !pid) return;
+    const pkg = (state?.offline_packages || []).find((p) => p.id === pid);
+    try {
+      const text = await file.text();
+      let payload;
+      try {
+        payload = JSON.parse(text);
+      } catch (_) {
+        throw new Error("文件不是合法 JSON，请选择 compute_offline.py 生成的 offline-result-*.json");
+      }
+      if (payload.package_id && payload.package_id !== pid) {
+        throw new Error(`结果内包号 ${payload.package_id} 与待回传包号 ${pid} 不一致`);
+      }
+      const url = pkg?.upload_url
+        || `/api/jobs/${encodeURIComponent(JOB)}/offline-packages/${encodeURIComponent(pid)}/upload`;
+      const r = await api(url, { method: "POST", body: payload });
+      if (r.idempotent) {
+        showBanner(`包 ${pid} 的同一份结果此前已收下，本次重复上传只计一次。`, "info", true);
+      } else {
+        showBanner(
+          `离线包 ${pid} 核对通过，整包 ${r.bands?.length ?? ""} 个行带已一次收下` +
+          (r.complete ? "；全部行带齐套，PNG 已发布！" : "；其余行带仍由在线工作器照常计算。"),
+          "success", true,
+        );
+      }
+      await refresh();
+    } catch (e) {
+      showBanner(`离线结果上传被拒收：${e.message}${e.code ? `（${e.code}）` : ""}`, "error", true);
+    } finally {
+      ev.target.value = "";
+      offlineUploadPkg = null;
+    }
+  });
+
   // --------------------------------------------------------------- events
   const EVENT_TEXT = {
     job_created: (e) => `任务 ${e.job_id} 创建：${e.config?.rows}×${e.config?.cols}，行带 ${e.config?.band_count} 个`,
@@ -306,6 +528,14 @@
     worker_exited: (e) => `工作器 ${e.worker} 进程退出（returncode ${e.returncode}）`,
     worker_offline_timeout: (e) => `工作器 ${e.worker} 心跳超时，标记离线（${e.last_seen_age_s}s）`,
     job_published: (e) => `🎉 全图 ${e.band_count} 个行带齐套（${e.rows}×${e.cols}，耗时 ${e.duration_s}s，参与：${(e.workers || []).join("、")}），坡度 PNG 已发布`,
+    offline_package_created: (e) => `📦 离线包 ${e.package} 已打包：派出 ${e.count} 个从未开算行带 [#${(e.bands || []).join(", #")}]，ZIP 含高程与 compute_offline.py 命令，等待断网电脑回传`,
+    offline_package_rejected: (e) => `📦 离线包未打成：请求 ${e.requested} 带，仅 ${e.available} 个未开算行带（${e.reason}），原分工继续`,
+    offline_package_accepted: (e) => `📥 离线包 ${e.package} 整包收下：${e.count} 个行带 [#${(e.bands || []).join(", #")}] 共 ${e.bytes} 字节（sha256 ${e.result_sha256}…）`,
+    offline_upload_rejected: (e) => `⛔ 离线结果核对未通过（${e.code}）：${e.message}`,
+    offline_upload_duplicate: (e) => `🔁 离线包 ${e.package} 的同一份结果重复上传，只计一次（sha256 ${e.result_sha256}…）`,
+    offline_package_withdrawn: (e) => `↩️ 离线包 ${e.package} 已撤回：${e.reclaimed?.length ?? 0} 个行带 [#${(e.reclaimed || e.bands || []).join(", #")}] 已收回在线工作器 ${e.target} 接手；旧包迟交作废`,
+    offline_withdraw_rejected: (e) => `⛔ 离线包撤回被拒绝（${e.reason}）：没有在线工作器能接手，包保持待回传`,
+    offline_package_voided: (e) => `🗑️ 离线包 ${e.package} 因任务重置作废（原状态 ${e.previous_status}），旧包迟交不予收下`,
   };
 
   function renderEvents(s) {
@@ -336,7 +566,11 @@
     pill.className = "pill pill-ok";
     pill.textContent = `已发布 ${fmtTime(s.job.published_at)}`;
     const cacheBust = `?t=${s.job.published_at}`;
-    const workers = [...new Set(s.bands.map((b) => b.owner))];
+    const workers = [...new Set(s.bands.map((b) => b.owner))].map((o) =>
+      String(o).startsWith("offline-pkg:")
+        ? `离线包 ${String(o).slice("offline-pkg:".length).slice(-6)}`
+        : o,
+    );
     box.innerHTML =
       `<img class="result-img" alt="彩色坡度 PNG" src="${s.urls.slope_color}${cacheBust}" />
        <div class="result-links">
@@ -370,6 +604,7 @@
       ensureElevImage(state);
       renderBands(state);
       renderWorkers(state);
+      renderOffline(state);
       renderEvents(state);
       renderResult(state);
       drawMap();
@@ -402,14 +637,20 @@
   });
 
   $("#resetBtn").addEventListener("click", async () => {
-    const ok = window.confirm("重置当前任务？现有行带状态与事件将清空（工作器会跟随新 epoch 继续领工）。");
+    const ok = window.confirm(
+      "重置当前任务？现有行带状态与事件将清空；该任务的离线包（含待回传/已收下）" +
+      "会一并作废，旧包迟交结果不再收下。工作器会跟随新任务继续领工。",
+    );
     if (!ok) return;
     try {
       await api(`/api/jobs/${encodeURIComponent(JOB)}/reset`, { method: "POST", body: {} });
       elevEpoch = null;
       cardEls.clear();
       $("#workerList").innerHTML = "";
-      showBanner("任务已重置为全新 64 行带，worker-1 将重新领取全部行带。", "info");
+      offlineSig = "";
+      offlineUploadPkg = null;
+      $("#offlineResultFile").value = "";
+      showBanner("任务已重置为全新 64 行带，worker-1 将重新领取全部行带；旧离线包已作废。", "info");
       await refresh();
     } catch (e) {
       showBanner(`重置失败：${e.message}`, "error", true);

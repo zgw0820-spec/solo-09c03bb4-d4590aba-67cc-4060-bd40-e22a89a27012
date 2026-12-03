@@ -56,6 +56,15 @@ W_DRAINING = "draining"    # 排空已受理，算完手头行带后退出
 W_DRAINED = "drained"      # 已完成排空并显式上报
 W_OFFLINE = "offline"      # 心跳超时 / 托管进程退出 / 被停止
 
+# 离线外业包状态（断网电脑帮忙算坡度）
+PKG_PENDING = "pending"        # 已打包下载，等待离线结果回传（每任务至多一个）
+PKG_ACCEPTED = "accepted"      # 包号/行带/格式核对通过，整包一次收下
+PKG_WITHDRAWN = "withdrawn"    # 网页撤回；有在线工作器接手时行带已收回
+PKG_VOID = "void"              # 任务重置后旧包作废（迟交也不收）
+
+# 包内行带的 owner 前缀（这些行带只等离线结果，不进在线工作器领工队列）
+OFFLINE_OWNER_PREFIX = "offline-pkg:"
+
 
 class DrainRejected(Exception):
     """没有合格的接活工作器，排空请求被拒绝。"""
@@ -64,6 +73,16 @@ class DrainRejected(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class OfflinePackageError(Exception):
+    """离线包操作被拒绝（数量非法/包已存在/行带不足/撤回无接活方/旧包作废等）。"""
+
+    def __init__(self, code: str, message: str, http_status: int = 409):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
 
 
 class JobNotFound(KeyError):
@@ -108,6 +127,31 @@ class Band:
     started_at: float | None = None
     finished_at: float | None = None
     data: bytes | None = None  # 本行带的 uint8 灰度原始字节（row_count*cols）
+    package_id: str | None = None  # 被离线外业包锁定时的包号（None = 在线派工池）
+
+
+@dataclass
+class OfflinePackage:
+    """一个待回传/已了结的离线外业包。
+
+    包内行带在打包瞬间从“从未开算”的行带中选出，owner 改为
+    ``offline-pkg:<id>`` 并置 ``package_id``，因此在线工作器的
+    claim-next / 再平衡 / 排空转交都不会碰到它们；它们只等离线结果。
+    """
+
+    id: str
+    job_id: str
+    epoch: int
+    count: int
+    band_indices: list[int]
+    status: str = PKG_PENDING
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    accepted_at: float | None = None
+    withdrawn_at: float | None = None
+    voided_at: float | None = None
+    reclaim_worker: str | None = None
+    result_sha256: str | None = None
 
 
 @dataclass
@@ -195,6 +239,7 @@ class Coordinator:
         self.lock = threading.RLock()
         self.jobs: dict[str, Job] = {}
         self.workers: dict[str, Worker] = {}
+        self.packages: dict[str, OfflinePackage] = {}
         self._reaper_thread: threading.Thread | None = None
         self._reaper_stop = threading.Event()
 
@@ -229,6 +274,23 @@ class Coordinator:
                     raise ValueError(f"job {job_id} 已存在")
                 old = self.jobs.pop(job_id)
                 self._event(old, "job_reset_discard", job_id=job_id)
+                # 重置 = 新 epoch：该任务所有未了结（待回传/已收下）的旧包
+                # 一律作废，旧包迟交上传会被拒绝；已撤回的包保持 withdrawn。
+                for pkg in self.packages.values():
+                    if pkg.job_id != job_id:
+                        continue
+                    if pkg.status in (PKG_PENDING, PKG_ACCEPTED):
+                        pkg.status = PKG_VOID
+                        pkg.voided_at = time.time()
+                        pkg.updated_at = pkg.voided_at
+                        self._event(
+                            old,
+                            "offline_package_voided",
+                            package=pkg.id,
+                            reason="job_reset",
+                            previous_status=pkg.status,
+                            bands=list(pkg.band_indices),
+                        )
             elev = build_elevation(cfg.rows, cfg.cols, cfg.seed)
             elev_png = encode_png(colorize_elevation(elev))
             bands: list[Band] = []
@@ -381,7 +443,8 @@ class Coordinator:
         """把“已领取但未开算”的行带从积压最多的 donor 处改派给新工作器。"""
         claimed_by_owner: dict[str, list[Band]] = {}
         for b in job.bands:  # bands 按 index 有序
-            if b.state == CLAIMED:
+            # 离线包锁定的行带只等离线结果，绝不参与在线再平衡
+            if b.state == CLAIMED and b.package_id is None:
                 claimed_by_owner.setdefault(b.owner, []).append(b)
         claimed_by_owner.pop(new_worker_id, None)
         if not claimed_by_owner:
@@ -640,6 +703,335 @@ class Coordinator:
         except OSError:
             return ""
 
+    # ------------------------------------------------------- offline packages
+    def get_offline_package(self, pkg_id: str) -> OfflinePackage:
+        pkg = self.packages.get(pkg_id)
+        if pkg is None:
+            raise KeyError(pkg_id)
+        return pkg
+
+    def _unstarted_bands(self, job: Job) -> list[Band]:
+        """从未开算（仍 claimed、无 started_at、未被离线包锁定）的行带，按序号。"""
+        return [
+            b for b in job.bands
+            if b.state == CLAIMED and b.started_at is None and b.package_id is None
+        ]
+
+    def _online_takers(self, job_id: str) -> list[Worker]:
+        """同任务、心跳存活、未排空/离线、可以再接行带的工作器。"""
+        return [
+            w for w in self.workers.values()
+            if w.job_id == job_id
+            and self._alive(w)
+            and not w.drain_requested
+            and w.status not in (W_DRAINING, W_DRAINED, W_OFFLINE)
+        ]
+
+    def create_offline_package(self, job_id: str, count: int) -> OfflinePackage:
+        """从“从未开算”的行带中选出 ``count`` 个打成一个离线包。
+
+        校验与选择全部在锁内、且在任何状态修改之前完成：数量非法、已有
+        待回传包或未开算行带不足时抛 :class:`OfflinePackageError`，分工
+        原封不动（“包没打成就继续原分工”）。
+        """
+        if isinstance(count, bool) or not isinstance(count, int) or not (1 <= count <= 8):
+            raise OfflinePackageError(
+                "BAD_PACKAGE_COUNT", "要派出的行带数必须是 1～8 的整数。", http_status=422
+            )
+        with self.lock:
+            job = self.get_job(job_id)
+
+            pending = [
+                p for p in self.packages.values()
+                if p.job_id == job_id and p.status == PKG_PENDING
+            ]
+            if pending:
+                old = min(pending, key=lambda p: p.created_at)
+                raise OfflinePackageError(
+                    "PACKAGE_ALREADY_PENDING",
+                    f"任务 {job_id} 每轮最多有一个包待回传：已有离线包 {old.id}"
+                    f"（{old.count} 个行带 #{', #'.join(map(str, old.band_indices))}）"
+                    "尚未回传。请先上传结果，或在网页撤回该包后再打包。",
+                    http_status=409,
+                )
+
+            candidates = self._unstarted_bands(job)
+            if len(candidates) < count:
+                avail = len(candidates)
+                self._event(
+                    job,
+                    "offline_package_rejected",
+                    reason="NOT_ENOUGH_UNSTARTED_BANDS",
+                    requested=count,
+                    available=avail,
+                )
+                hint = f"；可派数量上限为 {avail}" if avail > 0 else "；当前所有行带都已开算或完成"
+                raise OfflinePackageError(
+                    "NOT_ENOUGH_UNSTARTED_BANDS",
+                    f"从未开算的行带只有 {avail} 个，不足本次要派出的 {count} 个{hint}。"
+                    "请把行带数改小到 1～8 且不超过可派数量，或等在线工作器推进后再试；"
+                    "本次未生成离线包，原分工继续执行。",
+                    http_status=409,
+                )
+
+            chosen = candidates[:count]  # 按行带序号取最靠前的未开算带
+            pkg_id = f"op-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+            pkg = OfflinePackage(
+                id=pkg_id,
+                job_id=job_id,
+                epoch=job.epoch,
+                count=count,
+                band_indices=[b.index for b in chosen],
+            )
+            self.packages[pkg_id] = pkg
+            for b in chosen:
+                b.package_id = pkg_id
+                b.owner = OFFLINE_OWNER_PREFIX + pkg_id
+            self._event(
+                job,
+                "offline_package_created",
+                package=pkg_id,
+                count=count,
+                bands=[b.index for b in chosen],
+                row_ranges=[[b.row_start, b.row_end] for b in chosen],
+                owner=OFFLINE_OWNER_PREFIX + pkg_id,
+            )
+            return pkg
+
+    def package_summary(self, pkg: OfflinePackage, job: Job | None = None) -> dict[str, Any]:
+        job = job or self.jobs.get(pkg.job_id)
+        bands = []
+        if job is not None:
+            for idx in pkg.band_indices:
+                b = job.bands[idx]
+                bands.append({
+                    "index": b.index,
+                    "row_start": b.row_start,
+                    "row_end": b.row_end,
+                    "row_count": b.row_end - b.row_start,
+                    "state": b.state,
+                })
+        return {
+            "id": pkg.id,
+            "job_id": pkg.job_id,
+            "epoch": pkg.epoch,
+            "count": pkg.count,
+            "band_indices": list(pkg.band_indices),
+            "bands": bands,
+            "status": pkg.status,
+            "created_at": round(pkg.created_at, 3),
+            "updated_at": round(pkg.updated_at, 3),
+            "accepted_at": pkg.accepted_at,
+            "withdrawn_at": pkg.withdrawn_at,
+            "voided_at": pkg.voided_at,
+            "reclaim_worker": pkg.reclaim_worker,
+            "result_sha256": pkg.result_sha256,
+            "download_url": f"/api/jobs/{pkg.job_id}/offline-packages/{pkg.id}/download",
+            "upload_url": f"/api/jobs/{pkg.job_id}/offline-packages/{pkg.id}/upload",
+            "withdraw_url": f"/api/jobs/{pkg.job_id}/offline-packages/{pkg.id}/withdraw",
+        }
+
+    def submit_offline_package(self, job_id: str, pkg_id: str, payload: Any) -> dict[str, Any]:
+        """核对并一次收下整包离线结果。
+
+        核对顺序：包存在且属于本任务 → 包状态（作废/撤回/已收下幂等）→
+        包号/行带齐全/数据格式（:func:`terrain.offline_pkg.parse_result_payload`）
+        → 锁内原子写入全部行带并尝试发布。
+        """
+        # 延迟导入：offline_pkg 仅在类型层引用 state，避免循环导入
+        from .offline_pkg import OfflineResultFormatError, package_blob_sha256, parse_result_payload
+
+        with self.lock:
+            pkg = self.packages.get(pkg_id)
+            if pkg is None or pkg.job_id != job_id:
+                raise KeyError(pkg_id)
+            job = self.get_job(job_id)
+
+            if pkg.status == PKG_VOID:
+                raise OfflinePackageError(
+                    "PACKAGE_VOID",
+                    f"离线包 {pkg_id} 已因任务重置作废，旧包迟交的结果不予收下。",
+                    http_status=409,
+                )
+            if pkg.status == PKG_WITHDRAWN:
+                raise OfflinePackageError(
+                    "PACKAGE_WITHDRAWN",
+                    f"离线包 {pkg_id} 已在网页撤回，包内行带已收回在线工作器分工；"
+                    "撤回后旧包迟交结果作废，请勿再上传。",
+                    http_status=409,
+                )
+
+            try:
+                parsed = parse_result_payload(pkg, job, payload)
+            except OfflineResultFormatError as exc:
+                self._event(
+                    job,
+                    "offline_upload_rejected",
+                    package=pkg_id,
+                    code=exc.code,
+                    message=exc.message,
+                )
+                raise OfflinePackageError(exc.code, exc.message, http_status=400) from exc
+
+            blob_hash = package_blob_sha256(parsed)
+
+            if pkg.status == PKG_ACCEPTED:
+                # 同一份结果传两次只计一次：内容哈希一致 → 幂等成功，不重复入账
+                if pkg.result_sha256 == blob_hash:
+                    complete = all(b.state == DONE for b in job.bands)
+                    self._event(
+                        job,
+                        "offline_upload_duplicate",
+                        package=pkg_id,
+                        result_sha256=blob_hash[:12],
+                    )
+                    return {
+                        "ok": True,
+                        "accepted": True,
+                        "idempotent": True,
+                        "package_id": pkg_id,
+                        "bands": list(pkg.band_indices),
+                        "complete": complete,
+                        "published": job.published_at is not None,
+                    }
+                raise OfflinePackageError(
+                    "PACKAGE_ALREADY_ACCEPTED",
+                    f"离线包 {pkg_id} 已整包收下；本次上传内容与首次结果不一致，"
+                    "不能覆盖。同一份结果重复上传只会计一次。",
+                    http_status=409,
+                )
+
+            # PKG_PENDING：防御性确认行带仍由本包锁定
+            for pb in parsed:
+                b = job.bands[pb.index]
+                if b.package_id != pkg_id or b.state != CLAIMED:
+                    raise OfflinePackageError(
+                        "PACKAGE_STATE_CHANGED",
+                        f"行带 #{pb.index} 已不在离线包 {pkg_id} 的待回传状态"
+                        f"（package_id={b.package_id}, state={b.state}），不能收下。",
+                        http_status=409,
+                    )
+
+            now = time.time()
+            total_bytes = 0
+            for pb in parsed:
+                b = job.bands[pb.index]
+                b.data = pb.raw
+                b.state = DONE
+                b.finished_at = now
+                b.progress_rows = b.row_end - b.row_start
+                total_bytes += len(pb.raw)
+
+            pkg.status = PKG_ACCEPTED
+            pkg.accepted_at = now
+            pkg.updated_at = now
+            pkg.result_sha256 = blob_hash
+
+            self._event(
+                job,
+                "offline_package_accepted",
+                package=pkg_id,
+                count=len(parsed),
+                bands=[pb.index for pb in parsed],
+                bytes=total_bytes,
+                result_sha256=blob_hash[:12],
+                worker=OFFLINE_OWNER_PREFIX + pkg_id,
+            )
+
+            complete = all(b.state == DONE for b in job.bands)
+            if complete:
+                self._publish(job)
+            return {
+                "ok": True,
+                "accepted": True,
+                "idempotent": False,
+                "package_id": pkg_id,
+                "bands": list(pkg.band_indices),
+                "bytes": total_bytes,
+                "complete": complete,
+                "published": job.published_at is not None,
+                "publish_url": f"/api/jobs/{job_id}/slope.png" if job.published_at else None,
+            }
+
+    def withdraw_offline_package(self, job_id: str, pkg_id: str) -> dict[str, Any]:
+        """撤回丢失的离线包。
+
+        仅当存在同任务、在线存活、未排空的工作器时，才把包内行带收回
+        该工作器名下的正常 claimed 派工池；否则 409 拒绝，包保持待回传。
+        撤回成功后旧包的迟交上传一律作废（上传侧按状态拒绝）。
+        """
+        with self.lock:
+            pkg = self.packages.get(pkg_id)
+            if pkg is None or pkg.job_id != job_id:
+                raise KeyError(pkg_id)
+            job = self.get_job(job_id)
+
+            if pkg.status == PKG_WITHDRAWN:
+                return {
+                    "ok": True, "withdrawn": True, "idempotent": True,
+                    "package_id": pkg_id, "target": pkg.reclaim_worker,
+                    "reclaimed": list(pkg.band_indices),
+                }
+            if pkg.status == PKG_ACCEPTED:
+                raise OfflinePackageError(
+                    "PACKAGE_ALREADY_ACCEPTED",
+                    f"离线包 {pkg_id} 已回传并收下，不能撤回。",
+                    http_status=409,
+                )
+            if pkg.status == PKG_VOID:
+                raise OfflinePackageError(
+                    "PACKAGE_VOID",
+                    f"离线包 {pkg_id} 已随任务重置作废，无需撤回。",
+                    http_status=409,
+                )
+
+            takers = self._online_takers(job_id)
+            if not takers:
+                msg = (
+                    f"撤回离线包 {pkg_id} 需要有同任务的在线工作器接手 {pkg.count} 个行带；"
+                    "当前没有在线且可接活的工作器，撤回被拒绝，该包保持待回传。"
+                    "请先启动/网页加入一台工作器后再撤回；若离线结果仍可能送达，也可继续等待上传。"
+                )
+                self._event(
+                    job,
+                    "offline_withdraw_rejected",
+                    package=pkg_id,
+                    reason="NO_ONLINE_WORKER",
+                    bands=list(pkg.band_indices),
+                )
+                raise OfflinePackageError("NO_ONLINE_WORKER", msg, http_status=409)
+
+            target = min(takers, key=lambda w: self._queued_count(w, job_id))
+            reclaimed: list[int] = []
+            for idx in pkg.band_indices:
+                b = job.bands[idx]
+                if b.package_id == pkg.id and b.state == CLAIMED:
+                    b.package_id = None
+                    b.owner = target.id
+                    reclaimed.append(idx)
+
+            now = time.time()
+            pkg.status = PKG_WITHDRAWN
+            pkg.withdrawn_at = now
+            pkg.updated_at = now
+            pkg.reclaim_worker = target.id
+            self._event(
+                job,
+                "offline_package_withdrawn",
+                package=pkg_id,
+                target=target.id,
+                reclaimed=reclaimed,
+                bands=reclaimed,
+            )
+            return {
+                "ok": True,
+                "withdrawn": True,
+                "idempotent": False,
+                "package_id": pkg_id,
+                "target": target.id,
+                "reclaimed": reclaimed,
+            }
+
     # ---------------------------------------------------------------- publish
     def _publish(self, job: Job) -> None:
         arrs: list[np.ndarray] = []
@@ -746,6 +1138,7 @@ class Coordinator:
                     "row_count": b.row_end - b.row_start,
                     "state": b.state,
                     "owner": b.owner,
+                    "package_id": b.package_id,
                     "progress_rows": b.progress_rows,
                     "started_at": b.started_at,
                     "finished_at": b.finished_at,
@@ -797,6 +1190,12 @@ class Coordinator:
                 },
                 "bands": bands,
                 "workers": workers,
+                "offline_packages": [
+                    self.package_summary(p, job)
+                    for p in self.packages.values()
+                    if p.job_id == job_id
+                ],
+                "offline_available": len(self._unstarted_bands(job)),
                 "events": list(job.events[-MAX_EVENTS_PER_JOB:]),
                 "urls": {
                     "state": f"/api/jobs/{job.id}/state",

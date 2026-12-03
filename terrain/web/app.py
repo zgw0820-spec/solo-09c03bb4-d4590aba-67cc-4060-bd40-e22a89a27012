@@ -29,7 +29,9 @@ from ..state import (
     DrainRejected,
     JobConfig,
     JobNotFound,
+    OfflinePackageError,
 )
+from ..offline_pkg import build_package_zip
 from ..terrain import DEFAULT_SEED
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +118,15 @@ class ProgressIn(BaseModel):
 class ResultIn(BaseModel):
     worker_id: str
     data_b64: str
+
+
+class OfflinePackCreateIn(BaseModel):
+    # 题目要求：在出图页填写要派出的行带数（1～8）
+    count: int = Field(..., ge=1, le=8, description="要打包派出的未开算行带数（1～8）")
+
+
+class OfflineWithdrawIn(BaseModel):
+    note: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -407,3 +418,112 @@ def band_result(job_id: str, band_index: int, body: ResultIn) -> dict[str, Any]:
     except KeyError:
         raise HTTPException(status_code=404, detail="工作器未注册")
     return result
+
+
+# ---------------------------------------------------------------------------
+# 离线外业包（断网电脑帮忙算坡度）
+# ---------------------------------------------------------------------------
+def _offline_error(exc: OfflinePackageError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.http_status,
+        content={"ok": False, "code": exc.code, "detail": exc.message},
+    )
+
+
+@app.post("/api/jobs/{job_id}/offline-packages", status_code=201)
+def create_offline_package(job_id: str, body: OfflinePackCreateIn) -> dict[str, Any]:
+    """从该任务“从未开算”的行带中打包 ``count``（1～8）个离线包。
+
+    成功返回包摘要（含下载/上传/撤回 URL）；行带不足、已有待回传包等
+    情况返回 4xx + 中文说明，且不改动任何现有分工。
+    """
+    try:
+        pkg = coordinator.create_offline_package(job_id, body.count)
+    except JobNotFound:
+        raise HTTPException(status_code=404, detail=f"任务 {job_id} 不存在")
+    except OfflinePackageError as exc:
+        return _offline_error(exc)
+    job = coordinator.get_job(job_id)
+    summary = coordinator.package_summary(pkg, job)
+    return {"ok": True, "package": summary}
+
+
+@app.get("/api/jobs/{job_id}/offline-packages")
+def list_offline_packages(job_id: str) -> dict[str, Any]:
+    try:
+        job = coordinator.get_job(job_id)
+    except JobNotFound:
+        raise HTTPException(status_code=404, detail=f"任务 {job_id} 不存在")
+    return {
+        "job_id": job_id,
+        "available_unstarted": len(coordinator._unstarted_bands(job)),
+        "packages": [
+            coordinator.package_summary(p, job)
+            for p in coordinator.packages.values()
+            if p.job_id == job_id
+        ],
+    }
+
+
+@app.get("/api/jobs/{job_id}/offline-packages/{pkg_id}/download")
+def download_offline_package(job_id: str, pkg_id: str) -> Response:
+    """下载离线包 ZIP（manifest + elevation.bin + compute_offline.py + 说明）。"""
+    try:
+        pkg = coordinator.get_offline_package(pkg_id)
+        job = coordinator.get_job(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"离线包 {pkg_id} 不存在")
+    except JobNotFound:
+        raise HTTPException(status_code=404, detail=f"任务 {job_id} 不存在")
+    if pkg.job_id != job_id:
+        raise HTTPException(status_code=404, detail=f"离线包 {pkg_id} 不属于任务 {job_id}")
+    try:
+        zip_bytes = build_package_zip(pkg, job)
+    except Exception as exc:  # 打包失败不应影响服务
+        raise HTTPException(status_code=500, detail=f"离线包打包失败：{exc}") from exc
+    filename = f"offline-package-{pkg.id}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Package-Id": pkg.id,
+            "X-Package-Bands": ",".join(map(str, pkg.band_indices)),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/jobs/{job_id}/offline-packages/{pkg_id}/upload")
+def upload_offline_package(job_id: str, pkg_id: str, payload: dict[str, Any]) -> JSONResponse:
+    """上传断网电脑用包内命令算出的结果 JSON。
+
+    核对包号、行带是否齐全、Base64/字节长度/SHA-256 格式；通过后在
+    协调器锁内一次收下整包。同一份结果重复上传返回幂等成功（只计一次）；
+    撤回/重置后的旧包迟交返回 409 作废。
+    """
+    try:
+        result = coordinator.submit_offline_package(job_id, pkg_id, payload)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"离线包 {pkg_id} 不存在或不属于任务 {job_id}")
+    except JobNotFound:
+        raise HTTPException(status_code=404, detail=f"任务 {job_id} 不存在")
+    except OfflinePackageError as exc:
+        return _offline_error(exc)
+    return JSONResponse(status_code=200, content=result)
+
+
+@app.post("/api/jobs/{job_id}/offline-packages/{pkg_id}/withdraw")
+def withdraw_offline_package(
+    job_id: str, pkg_id: str, body: OfflineWithdrawIn | None = None
+) -> JSONResponse:
+    """撤回丢失的离线包；有同任务在线工作器时才收回行带。"""
+    try:
+        result = coordinator.withdraw_offline_package(job_id, pkg_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"离线包 {pkg_id} 不存在或不属于任务 {job_id}")
+    except JobNotFound:
+        raise HTTPException(status_code=404, detail=f"任务 {job_id} 不存在")
+    except OfflinePackageError as exc:
+        return _offline_error(exc)
+    return JSONResponse(status_code=200, content={"ok": True, **result})

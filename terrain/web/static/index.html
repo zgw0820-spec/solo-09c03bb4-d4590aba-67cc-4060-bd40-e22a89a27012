@@ -12,7 +12,7 @@
       <div class="logo" aria-hidden="true">⛰️</div>
       <div class="brand-text">
         <h1>地形坡度出图页</h1>
-        <p class="sub">内置高程栅格 · 3×3 Sobel 梯度 · 行带派工 / 网页加入 / 排空转交 · 像素与单台整图一致</p>
+        <p class="sub">内置高程栅格 · 3×3 Sobel 梯度 · 行带派工 / 网页加入 / 排空转交 · 离线外业包（断网电脑算坡度） · 像素与单台整图一致</p>
       </div>
     </div>
     <div class="top-actions">
@@ -34,6 +34,7 @@
         <div class="legend">
           <span class="legend-item"><i class="swatch" style="background:#3b82f6"></i>worker-1 已领/计算</span>
           <span class="legend-item"><i class="swatch" style="background:#f59e0b"></i>worker-2 已领/计算</span>
+          <span class="legend-item"><i class="swatch" style="background:#7c3aed"></i>离线包行带（等断网结果）</span>
           <span class="legend-item"><i class="swatch swatch-run"></i>计算中（白进度）</span>
           <span class="legend-item"><i class="swatch swatch-done"></i>已完成</span>
         </div>
@@ -50,6 +51,28 @@
     </section>
 
     <aside class="side">
+      <section class="panel offline-panel" id="offlinePanel">
+        <div class="panel-head">
+          <h2>离线外业包 · 断网电脑也能算坡度</h2>
+          <span id="offlinePill" class="pill pill-muted small">无待回传包</span>
+        </div>
+        <p class="muted offline-intro">
+          填要派出的行带数（<b>1～8</b>），系统从<b>从未开算</b>的行带中打包下载 ZIP：
+          包里含同一份高程与纯 Python 计算命令 <code>compute_offline.py</code>，
+          断网电脑运行后把结果 JSON 选回本页上传即可。每轮最多一个包待回传，
+          包内行带只等离线结果，其余行带照常派工；行带不够会提示且不影响原分工。
+        </p>
+        <div class="offline-form">
+          <label for="offlineCount">派出行带数</label>
+          <input id="offlineCount" type="number" min="1" max="8" step="1" value="4"
+                 inputmode="numeric" aria-label="要派出的行带数，1 到 8" />
+          <span class="muted tiny" id="offlineAvailable">可打包未开算：–</span>
+          <button id="packBtn" class="btn btn-primary" type="button">打包并下载离线包</button>
+        </div>
+        <div id="offlinePkgList" class="pkg-list" aria-label="离线包列表"></div>
+        <input id="offlineResultFile" type="file" accept=".json,application/json" class="hidden" />
+      </section>
+
       <section class="panel">
         <div class="panel-head">
           <h2>工作器</h2>
@@ -82,6 +105,7 @@
 
   <footer class="foot">
     FastAPI + 原生 HTML/JS ｜ 协调器与状态机在 Web 服务内 ｜ 工作器经 HTTP 领工、逐行上报 ｜
+    离线包内含 <code>python compute_offline.py</code> 纯标准库计算命令 ｜
     <code>docker compose up --build</code> 启动网页与第一台工作器
   </footer>
 

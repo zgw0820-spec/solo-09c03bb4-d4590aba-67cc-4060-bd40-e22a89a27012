@@ -12,3 +12,7 @@ output/*
 # 系统/编辑器
 .DS_Store
 *.swp
+
+# 本地核对脚手架（pip 引导、jsdom 安装、临时脚本与解压模拟目录）
+.tooling/
+node_modules/

@@ -199,3 +199,146 @@ PNG、第一台开算、网页加入第二台并接手“已领未开算”行�
 每行一次/齐套发布、分布式像素与单台整图**零差异（PNG 字节级相同）**、
 Docker Compose 编排文件齐备。唯一未在本环境完成的是 Docker 构建/运行本身
 （沙箱无容器运行时），已用同构本地拓扑替代验证并在上方明确标注。
+
+---
+
+# 第二轮交付（2026-12-03）：离线外业包 —— 没有网络的外业电脑也能算坡度
+
+本节记录新增“离线外业包”需求的逐条落地与**本环境实际执行**的自测结果。
+所有新脚本/报告/产物在 `output/offline-check/`（结构化结果
+`latest-offline.json`、`latest-offline-ui.json`、`run-offline-final.log`、
+各场景 ZIP/结果 JSON/PNG/worker 日志），回归日志在
+`output/integration/run-regression-offline-feature.log`，均可复跑。
+
+## 6. 需求 → 实现 → 实测证据
+
+| 需求（原题要点） | 实现位置 | 实测结果 |
+| --- | --- | --- |
+| 断网电脑也能帮忙算坡度；出图页填行带数 **1～8**，从**从未开算**的行带打包下载 | 网页新面板 `index.html#offlinePanel` + `app.js packOffline/renderOffline`；`POST /api/jobs/{id}/offline-packages`（Pydantic `Field(ge=1,le=8)`）；`Coordinator.create_offline_package` 选 `state=claimed & started_at is None & package_id is None` 最前 N 带；`offline_pkg.build_package_zip` 生成 ZIP | E2E 场景 A：count=4 → 201，包 `op-20261203-100400-9b9d58…`，行带 `[0,1,2,3]`；count=0/9 → **422**；jsdom 冒烟断言输入框 min=1/max=8/默认 4、快照“可打包未开算：64”、点击后卡片“待回传 [#0, #1, #2]”并触发 ZIP 下载链，**18/18 通过** |
+| ZIP 用包里的高程在断网电脑算结果，再到网页上传；提供命令 | ZIP 含 `manifest.json`、`elevation.bin`（同一份 float64 小端，2,097,152 B）、`compute_offline.py`（仓库 `terrain/offline_compute.py` 原样打入，**仅标准库**）、中文 README；命令 `python compute_offline.py [--pkg-dir … --out …]`；网页文件选择器读取结果 JSON 后 POST 上传 | ① 全新解压目录里**不带参数**运行文档原命令 `python3 -I compute_offline.py`（cwd=解压目录）rc=0，生成 `offline-result-op-….json`；② E2E 每次把 ZIP 解压到独立新目录并以 `python -I`（隔离模式、禁用 user site、无 numpy）运行包内脚本，61 项中“ZIP 四件套齐全”“隔离模式算成功”均 PASS；③ 脚本产出的 4/2/3/2 带字节与 `compute_band_gray` numpy 路径逐像素比对 **总差异 0**；专项全量核对 512 行×64 带=262144 像素 **零差异** |
+| 行带不够就提示；包没打成就继续原分工 | 数量/在途包/候选数全部在锁内、任何修改前校验；不足抛 `NOT_ENOUGH_UNSTARTED_BANDS`（409，中文“从未开算的行带只有 X 个，不足…本次未生成离线包，原分工继续执行”） | 场景 E：32 行/8 行带=**4 带**的任务要 8 → 409 且详情含“只有 4 个”“8”；要 5 同样 409；随后 `GET packages` 为空、`available_unstarted=4`、4 带仍全部 owner=`small-w1`、`package_id=None`、`claimed`；count=4 恰好成功 |
+| 每轮最多一个包待回传；包内行带只等离线结果，其余照常派工 | 每任务 `pending` 包唯一约束 → `PACKAGE_ALREADY_PENDING`（409，带现有包号）；包带 owner 改 `offline-pkg:<id>` 并置 `Band.package_id`；`claim_next` 按 worker id 匹配天然跳过；`_rebalance` 显式排除 `package_id is not None`；drain 只转本 worker owner 的 claimed 带 | A：第二个 count=2 → 409 `PACKAGE_ALREADY_PENDING`，详情含首个包号；jsdom 中再次打包显示同一中文横幅。**并发证据**：A 中包仍 pending 时拉起真实 worker，轮询到在线已完成带 `[4,5,6,7,8,9,10,11]`（≥3）而包内 `[0–3]` 仍 `claimed + package_id=pid`（新增断言 PASS）；发布事件 workers 同时含 `off-ok-…-w1` 与 `offline-pkg:op-…` |
+| 上传核对包号、行带齐全、数据格式，通过后一次收下整包 | `offline_pkg.parse_result_payload`：格式标识、body 包号==路径包号、bands 非空、序号属于本包、不重复、Base64 strict、字节数==`行数×列数`、可选 SHA-256；`Coordinator.submit_offline_package` 锁内原子写全部带并置 accepted，随后统一 `_publish` | A 的 6 类坏上传全部 **400** 且码正确：包号不符 `PACKAGE_ID_MISMATCH`、坏 Base64 `RESULT_BAD_BASE64`、长度错 `RESULT_BAD_LENGTH`、缺带 `PACKAGE_BANDS_INCOMPLETE`（详情列出缺少 #2,#3）、包外带 `RESULT_BAND_NOT_IN_PACKAGE`、重复带 `RESULT_BAND_DUPLICATE`；每次坏传后包仍 pending、4 带仍锁定、done=0。合法上传 → 200 `accepted=true idempotent=false bands=[0,1,2,3] bytes=16384`，一次收下 |
+| 同一份结果传两次只计一次 | 收下时存整包灰度拼接 SHA-256；accepted 状态下重传哈希相同 → `idempotent=true` 直接返回，不重写、不重发 | A：第二次同一 JSON → 200 `idempotent=true`；快照 `result_sha256` 存在；事件台账 `offline_package_accepted` 恰 **1 条**、`offline_upload_duplicate` 恰 **1 条** |
+| 包丢了可网页撤回；有在线工作器能接手才收回行带 | `withdraw_offline_package`：候选=同 job、`_alive`（进程/心跳 8s）、未 drain、状态非 draining/drained/offline；无候选 → 409 `NO_ONLINE_WORKER` 且包保持 pending；有候选 → 选积压最少者，包带清 `package_id`、owner 改派，状态 withdrawn、记 `reclaim_worker` | 场景 C：无 worker 撤回 → 409 `NO_ONLINE_WORKER`（中文“没有在线且可接活的工作器…包保持待回传”），包仍 pending、带仍锁定，事件 `offline_withdraw_rejected`；脚本拉起 `off-now-…-w1` 注册后再撤 → 200 `reclaimed=[0,1] target=该 worker`。场景 B：worker 在线时撤回 → 200 收回 `[0,1,2]`，快照 owner 全部回到 worker、`package_id=None`，事件 `offline_package_withdrawn`；jsdom 冒烟同样走完“无 worker 撤回 409 横幅 → 拉起 ui-w1 → 撤回成功卡片注明收回 ui-w1” |
+| 撤回或重置后，旧包迟交也作废 | 撤回后状态 `withdrawn` → 上传 409 `PACKAGE_WITHDRAWN`；`create_job(replace=True)` 重置时把该任务 pending/accepted 包全部置 `void`（记 `voided_at` + `offline_package_voided` 事件）→ 上传 409 `PACKAGE_VOID` | B：撤回后上传**原结果** → 409 `PACKAGE_WITHDRAWN`（详情含“撤回…作废”），再传仍 409；且 64 带最终全部由 `off-wd-…-w1` 各恰好一次 start/done（证明旧结果未入账、行带确实被在线重算）。C 撤回后迟交同样 409。D：重置后旧包上传 → 409 `PACKAGE_VOID`（详情含“重置作废”），快照新任务 64 带 0 完成、旧包 `void`；重置后新 worker-1 完成发布 |
+| 齐套后 PNG 与单机整图逐像素一致 | 离线脚本与 `terrain/slope.py` 同表达式/同分组/同量化；服务端只按字节拼装；发布走原 `_publish` 拼接+PNG 编码 | 场景 A（4 离线带+60 在线带）、B（撤回收回后全在线）、C（同 B 分支）、D（重置后全在线）下载发布 PNG 与 `terrain.reference` 同参数参考数组比对：**灰度差异像素均 0/262144、彩色均 0**；回归 main 产物 md5 仍为 `e3befbc023dc7592d7709b3d5a4420e0`（灰）/`e30303ae25f2bc215839c559aff10aba`（彩色），与第一轮基线字节相同 |
+| 沿用可启动的 Docker Compose | `docker-compose.yml`/`Dockerfile` 拓扑与命令不变；新模块都在 `terrain/` 包内，`COPY terrain /app/terrain` 自动带上；离线功能纯 HTTP+内存打包，无需新服务/卷/端口 | `docker-compose.yml` YAML 解析通过，服务 `web/worker1/worker-remote`、端口 8000、healthcheck、卷与命令逐项核对；`Dockerfile` 关键指令与新文件存在性断言通过。**本沙箱仍无 docker 二进制/daemon/sock 且无法安装**（尝试下载 compose 二进制因 GitHub 网络中断失败），未实跑 `compose up`；最终代码的等价进程拓扑（uvicorn + 真实 worker 子进程 + 真实 ZIP 内脚本）已全链路实测 |
+| 交付前核对改动、自测正常回包与撤回后迟交、写明功能/结果/未完成项 | 见第 7–9 节命令与本报告；新增 `tests/test_offline_package.py` 7 项 | `pytest tests/ -q` → **13 passed**；离线 E2E **61/0**；UI DOM **18/0**；旧编排回归 **60/0**；`compileall`、`node --check` 均通过 |
+
+## 7. 本轮实际执行的核对命令与结果（可复跑）
+
+```bash
+# 环境准备（本沙箱原先无 numpy/pip；已用 get-pip --user 安装 requirements + pytest）
+python3 -m pip install --user --break-system-packages -r requirements.txt pytest
+# 前端 DOM 冒烟依赖（装在工作区外的工具目录，不影响项目）
+mkdir -p .tooling/jsdom-ui && cd .tooling/jsdom-ui && npm i jsdom@24
+
+# 1) 核心像素测试（原 6 项 + 新增离线包 7 项）
+python3 -m pytest tests/ -q
+# → 13 passed in ~1.3s
+python3 tests/test_core.py                       # 6/6 passed
+python3 -m compileall -q terrain scripts tests   # OK
+node --check terrain/web/static/app.js           # OK
+node --check scripts/offline_ui_smoke.js         # OK
+
+# 2) 离线包专项端到端（脚本自行拉起 uvicorn:8012 与真实 worker，约 34s）
+python3 scripts/offline_package_check.py
+# → ===== 离线包核对结果：61 passed / 0 failed （33.9s）=====
+#   报告 output/offline-check/result-offline-<ts>.json 与 latest-offline.json
+#   日志 output/offline-check/run-offline-final.log
+
+# 3) 真实 app.js 的 jsdom DOM/交互冒烟（先在 8000 起最终代码服务）
+python3 -m uvicorn terrain.web.app:app --host 127.0.0.1 --port 8000 &
+node scripts/offline_ui_smoke.js http://127.0.0.1:8000
+# → ===== DOM 冒烟：18 passed / 0 failed =====
+#   报告 output/offline-check/latest-offline-ui.json
+
+# 4) 旧功能回归（isolated 33 + main 27，共 60 项）
+python3 scripts/integration_check.py --api http://127.0.0.1:8000 \
+    --profile all --spawn-w1
+# → ===== 结果：60 passed / 0 failed （20.94s）=====
+#   日志 output/integration/run-regression-offline-feature.log
+
+# 5) 断网命令原样验证：解压任意场景 ZIP 到新目录后
+python3 -I compute_offline.py      # 无参数；rc=0，写出 offline-result-<包号>.json
+```
+
+`offline_package_check.py` 的 5 个场景：A 正常回包+幂等+并发派工+混合齐套
+（约 27 项）、B 有 worker 撤回+迟交作废+全在线像素（约 12 项）、
+C 无 worker 撤回被拒→上线后撤回（约 10 项）、D 重置作废旧包（约 8 项）、
+E 行带不足提示与原分工不变（约 4 项），合计 61 项断言全部通过。
+
+## 8. 本轮改动/新增文件清单
+
+**新增（产品代码与测试/自测）**
+
+- `terrain/offline_compute.py` —— 随包分发的纯标准库离线计算命令（标量
+  复刻 `slope_gray_row` 表达式与量化；含 `--pkg-dir/--out`，也可无参运行）。
+- `terrain/offline_pkg.py` —— 离线包 manifest/ZIP 构建、README 生成、
+  回传结果 `parse_result_payload` 全套格式核对、整包哈希。
+- `scripts/offline_package_check.py` —— 离线包一键 E2E（可自起服务/worker/
+  解压运行包内命令；输出 JSON 报告与产物）。
+- `scripts/offline_ui_smoke.js` —— jsdom 执行真实 `app.js` 的 18 项 UI 冒烟。
+- `tests/test_offline_package.py` —— 7 项 pytest：包内脚本与 numpy 逐像素
+  一致（`-I` 子进程）、打包规则/数量/不足、收下+幂等+发布、格式错误保留
+  pending、撤回门控与迟交作废、重置 void、HTTP 路由与 ZIP 下载。
+
+**修改**
+
+- `terrain/state.py` —— 新增 `OfflinePackage`/包状态常量/`OfflinePackageError`、
+  `Band.package_id`、`Coordinator.packages`；`create_offline_package`、
+  `submit_offline_package`（幂等）、`withdraw_offline_package`（接活门控）、
+  `package_summary`、快照 `offline_packages/offline_available` 与 band
+  `package_id`；重置时旧包 void；`_rebalance` 排除包锁定带。
+- `terrain/web/app.py` —— 新增 `OfflinePackCreateIn/OfflineWithdrawIn` 与
+  5 个路由（创建/列表/下载/上传/撤回）及统一错误码响应。
+- `terrain/web/static/index.html` —— 右侧新增「离线外业包」面板（数量输入、
+  打包按钮、包列表、隐藏文件输入）、图例紫色离线包行带、页脚命令说明。
+- `terrain/web/static/app.js` —— 离线面板渲染/轮询签名刷新、打包+ZIP 下载、
+  结果文件读取上传、撤回确认与 409 横幅、8 类新事件中文文案、离线 owner
+  配色与芯片 tooltip、重置联动。
+- `terrain/web/static/styles.css` —— 离线面板/包卡片/徽标/表单样式。
+- `README.md` —— 新增离线包专章、API 表 5 行、目录结构与自测命令更新。
+- `VERIFICATION.md` —— 本节。
+
+**运行产物（`output/` 已被 `.gitignore` 忽略）**：`output/offline-check/`
+（61 项 JSON 报告、18 项 UI JSON、最终日志、各场景 ZIP/结果/PNG/worker 日志）、
+`output/integration/run-regression-offline-feature.log`。
+
+## 9. 未完成项 / 已知限制（如实说明）
+
+1. **Docker 仍未在本沙箱实跑**：环境无 `docker`/`docker compose` 二进制、
+   无 `/var/run/docker.sock`、无 root/sudo；尝试下载 compose 独立二进制时
+   GitHub 连接中断。已完成 Compose YAML 解析、服务/端口/健康检查/卷/命令核对
+   与 Dockerfile 指令/路径断言；最终代码用本机 uvicorn + 真实 worker 子进程
+   全链路实测（与容器内同构：join/自测拉起子进程均用
+   `sys.executable -m terrain.worker` + `PYTHONPATH`）。**建议在有 Docker
+   的环境执行 `docker compose up --build -d` 后，在页面右侧面板走一遍
+   打包→断网命令→上传→撤回。**
+2. **未做真实浏览器截图**：沿用 jsdom 24 执行真实 `app.js` 的方式做 18 项
+   DOM/交互断言（含 fetch 桥接、canvas 2d 桩、Blob.text polyfill），运行期
+   无 `app.js`/TypeError 类错误；视觉以 CSS 与 DOM 结构为准。
+3. **离线脚本的跨平台浮点说明**：脚本以标量 double 按与 numpy 完全相同的
+   运算分组实现（`+,-,*,/` 逐操作舍入一致，`math.hypot/atan/degrees` 对应
+   平台 libm），在本环境（Linux x86_64、glibc、Python 3.11，`python -I`）
+   对题目固定栅格全量 262144 像素与 numpy 结果**零差异**；服务端按设计只
+   校验格式/长度/哈希而不重算（离线计算本来就是外业电脑的贡献）。若在极端
+   异构 libm 上出现恰好落在量化半整数边界的像素，理论上可能有 1 级差异；
+   当前固定地形实测未出现。
+4. **状态仍为单 Web 进程内存态**（与第一轮相同）：Web 重启后任务与离线包
+   记录清空；未接 SQLite/Redis、无鉴权（面向本地/可信网络）。
+5. 本工作区 git 索引处于平台归档留下的特殊状态（HEAD 含初始归档、索引为空、
+   工作区文件为未跟踪/改动状态）；按规则**未执行 git commit**，全部交付在
+   工作区；`.tooling/`（pip 引导、jsdom 安装、临时核对脚本）为环境脚手架，
+   不属于产品代码，可随时删除（UI 冒烟在缺 jsdom 时会给出安装提示）。
+
+## 10. 第二轮结论
+
+题目新增的离线外业包能力已全部落地并在本环境实测通过：1～8 行带打包下载、
+行带不足提示且不影响原分工、每轮单包待回传且包带锁定/其余照常派工（含并发
+证据）、包内纯标准库命令在隔离模式下产出与 numpy 零差异的结果、上传四项
+核对后整包原子收下、重复结果幂等一次、撤回的在线接活门控与撤回/重置后迟交
+作废均有专门场景断言、混合产物 PNG 逐像素一致且既有编排 60 项回归全过、
+Docker Compose 文件沿用且结构有效。唯一环境性缺口仍是沙箱内无法真正
+`docker compose up` 与真实浏览器截图，已用同构进程拓扑 + jsdom 替代并标注。
