@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>地形坡度出图页 · 3×3 Sobel 分布式行带渲染</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">⛰️</div>
+      <div class="brand-text">
+        <h1>地形坡度出图页</h1>
+        <p class="sub">内置高程栅格 · 3×3 Sobel 梯度 · 行带派工 / 网页加入 / 排空转交 · 像素与单台整图一致</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="jobPill" class="pill pill-muted">连接中…</span>
+      <button id="joinBtn" class="btn btn-primary" type="button">＋ 网页加入第二台工作器</button>
+      <button id="resetBtn" class="btn btn-ghost" type="button" title="清空当前任务并重新派工（测试/演示用）">重置任务</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden" role="status">
+    <span id="bannerText"></span>
+    <button id="bannerClose" class="banner-close" type="button" aria-label="关闭提示">×</button>
+  </div>
+
+  <main class="layout">
+    <section class="panel map-panel">
+      <div class="panel-head">
+        <h2>高程底图与行带派工态势</h2>
+        <div class="legend">
+          <span class="legend-item"><i class="swatch" style="background:#3b82f6"></i>worker-1 已领/计算</span>
+          <span class="legend-item"><i class="swatch" style="background:#f59e0b"></i>worker-2 已领/计算</span>
+          <span class="legend-item"><i class="swatch swatch-run"></i>计算中（白进度）</span>
+          <span class="legend-item"><i class="swatch swatch-done"></i>已完成</span>
+        </div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="mapCanvas" width="512" height="512"></canvas>
+        <div id="canvasHint" class="canvas-hint">正在加载内置高程栅格…</div>
+      </div>
+      <div class="panel-head band-head">
+        <h2>各行带派工 / 完成状态 <span id="bandCount" class="muted"></span></h2>
+        <span id="progressText" class="progress-text"></span>
+      </div>
+      <div id="bandGrid" class="band-grid" aria-label="行带状态网格"></div>
+    </section>
+
+    <aside class="side">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>工作器</h2>
+          <button id="refreshBtn" class="btn btn-tiny" type="button">立即刷新</button>
+        </div>
+        <div id="workerList" class="worker-list">
+          <p class="muted">暂无工作器注册…</p>
+        </div>
+      </section>
+
+      <section class="panel result-panel">
+        <div class="panel-head">
+          <h2>成品发布</h2>
+          <span id="publishState" class="pill pill-muted">未发布</span>
+        </div>
+        <div id="resultBox" class="result-box">
+          <p class="muted">全部行带完成、拼装并通过长度/顺序校验后，坡度 PNG 才会发布。每个输出行只计算一次。</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>派工事件流</h2>
+          <span class="muted tiny">每秒刷新 · 最新在上</span>
+        </div>
+        <div id="eventLog" class="event-log"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="foot">
+    FastAPI + 原生 HTML/JS ｜ 协调器与状态机在 Web 服务内 ｜ 工作器经 HTTP 领工、逐行上报 ｜
+    <code>docker compose up --build</code> 启动网页与第一台工作器
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

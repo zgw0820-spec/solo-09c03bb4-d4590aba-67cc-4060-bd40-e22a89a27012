@@ -1,0 +1,37 @@
+集成核对开始 api=http://127.0.0.1:8000 profile=main
+health: {'ok': True, 'service': 'terrain-slope', 'jobs': ['main', 'it-a-1796263470', 'it-a-1796263670', 'it-b-1796263670']}
+  [PASS] 首页 index.html 可访问且含标题
+  [PASS] 静态 app.js 可访问
+
+=== main profile：重置 main 任务 ===
+
+=== 场景 main: join=worker-2  drain worker-1 -> refuse drain worker-2 ===
+  w1 已完成 1 带，准备网页加入 worker-2
+  [PASS] 网页加入接口返回 created/worker — created=True pid=544
+  [PASS] 第二台接手了 ≥16 个 w1 已领但未开算的行带 — donor=worker-1 接管 31 带: #[33, 34, 35, 36, 37]...
+  [PASS] 被接管行带当前 owner 全部变为第二台 — 样例 owner=['worker-2', 'worker-2', 'worker-2', 'worker-2', 'worker-2']
+  [PASS] 接管发生时这些行带均未完成（join 只改派 claimed） — 状态均为 claimed/running
+  [PASS] 调速 API 生效并持久化 — delay=150
+  [PASS] 调速后第二台仍在逐行推进（1.6s 内推进 ≥3 输出行） — rows 0 -> 9 (delta=9)
+  [PASS] 排空第一台返回 200 受理 — status=200 body={"ok":true,"accepted":true,"worker":"worker-1","target":"worker-2","transferred":[7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],"current_band":6}
+  [PASS] 排空时剩余未开算行带立即转给第二台 — target=worker-2 转移 26 带
+  [PASS] 事件流记录 drain_accepted
+  [PASS] 第一台算完手头行带后进程以 0 退出 — returncode=0
+  [PASS] 协调器中第一台状态为 drained/offline — status=drained
+  [PASS] w1 日志包含排空退出记录 — log=main-worker-1.log
+  [PASS] 无接活方时排空第二台返回 409 — status=409
+  [PASS] 拒绝码为 NO_FALLBACK_WORKER 且带中文说明 — code=NO_FALLBACK_WORKER detail=工作器 worker-2 没有可接活的同任务在线工作器，拒绝下线；该工作器按原分工继续计算。
+  [PASS] 被拒绝后排空标志未置位、状态仍为在线/忙碌 — drain_requested=False status=busy
+  [PASS] 拒绝下线后第二台按原分工继续出活 — bands_done 8 -> 10
+  [PASS] 全图齐套后任务发布 — 耗时 7.17s
+  [PASS] main 灰度 PNG 与单台整图逐像素一致 — shape=(512, 512) 差异像素=0
+  [PASS] main 彩色 PNG 与参考色带逐像素一致 — shape=(512, 512, 3) 差异像素=0
+  [PASS] main 全部 64 个行带都有且仅有一次 band_started — started=64
+  [PASS] main 全部 64 个行带都有且仅有一次 band_done — done=64
+  [PASS] main 每个行带 start/done 归属同一工作器（无重复计算/错拼）
+  [PASS] main 行带范围无缝覆盖 [0,512) 且全部 done
+  [PASS] Web 进程落盘 output/slope.png（main 规范名） — /workspace/output/slope.png exists=True
+  [PASS] 落盘 output/slope.png 与单台参考逐像素一致 — 差异=0
+
+===== 结果：27 passed / 0 failed （8.71s）=====
+报告写入 /workspace/output/integration/result-main-20261203-020829.json

@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 运行产物（保留目录）
+output/*
+!output/.gitkeep
+
+# 系统/编辑器
+.DS_Store
+*.swp

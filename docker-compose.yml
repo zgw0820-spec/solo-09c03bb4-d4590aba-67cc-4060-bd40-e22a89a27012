@@ -1,0 +1,80 @@
+# 地形坡度出图一键编排：
+#   docker compose up --build -d
+# 启动后：
+#   网页      http://localhost:8000
+#   worker-1  随 compose 自动启动的“第一台本地工作器”，领取 main 任务全部行带
+#   第二台    在网页右上角点击“＋ 网页加入第二台工作器”（由 web 容器拉起 worker-2）
+# 可选的“第二台容器/另一台机器”方式：
+#   docker compose --profile remote up -d worker-remote
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: terrain-slope:latest
+    container_name: terrain-web
+    ports:
+      - "8000:8000"
+    environment:
+      OUTPUT_DIR: /app/output
+      # 网页按钮在 web 容器内拉起 worker-2，回调容器自身的 8000
+      TERRAIN_SPAWN_API: http://127.0.0.1:8000
+    volumes:
+      - ./output:/app/output
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      start_period: 10s
+      retries: 12
+
+  worker1:
+    image: terrain-slope:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: terrain-worker1
+    command:
+      - python
+      - -m
+      - terrain.worker
+      - --id
+      - worker-1
+      - --api
+      - http://web:8000
+      - --job
+      - main
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - ./output:/app/output
+    restart: "no"
+
+  # 可选：把“第二台”做成独立容器（模拟另一台机器）。
+  # 注意：若已用网页按钮加入 worker-2，不要同时用同一 id 的服务；
+  # 这里使用独立 id worker-remote，可与网页加入的 worker-2 并存。
+  worker-remote:
+    image: terrain-slope:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: terrain-worker-remote
+    profiles: ["remote"]
+    command:
+      - python
+      - -m
+      - terrain.worker
+      - --id
+      - worker-remote
+      - --api
+      - http://web:8000
+      - --job
+      - main
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - ./output:/app/output
+    restart: "no"

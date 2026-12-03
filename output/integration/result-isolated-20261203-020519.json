@@ -1,0 +1,58 @@
+{
+  "profile": "isolated",
+  "elapsed_s": 49.01,
+  "passed": 9,
+  "failed": 1,
+  "checks": [
+    {
+      "name": "网页加入接口返回 created/worker",
+      "ok": true,
+      "detail": "created=True pid=461"
+    },
+    {
+      "name": "第二台接手了 ≥16 个 w1 已领但未开算的行带",
+      "ok": true,
+      "detail": "donor=it-a-w1 接管 31 带: #[33, 34, 35, 36, 37]..."
+    },
+    {
+      "name": "被接管行带当前 owner 全部变为第二台",
+      "ok": true,
+      "detail": "样例 owner=['it-a-w2', 'it-a-w2', 'it-a-w2', 'it-a-w2', 'it-a-w2']"
+    },
+    {
+      "name": "接管发生时这些行带均未完成（join 只改派 claimed）",
+      "ok": true,
+      "detail": "状态均为 claimed/running"
+    },
+    {
+      "name": "调速 API 生效并持久化",
+      "ok": true,
+      "detail": "delay=150"
+    },
+    {
+      "name": "调速后第二台仍在逐行推进（1.6s 内推进 ≥3 输出行）",
+      "ok": true,
+      "detail": "rows 0 -> 9 (delta=9)"
+    },
+    {
+      "name": "排空第一台返回 200 受理",
+      "ok": true,
+      "detail": "status=200 body={\"ok\":true,\"accepted\":true,\"worker\":\"it-a-w1\",\"target\":\"it-a-w2\",\"transferred\":[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],\"current_band\":3}"
+    },
+    {
+      "name": "排空时剩余未开算行带立即转给第二台",
+      "ok": true,
+      "detail": "target=it-a-w2 转移 29 带"
+    },
+    {
+      "name": "事件流记录 drain_accepted",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "场景执行未抛出异常",
+      "ok": false,
+      "detail": "Traceback (most recent call last):\n  File \"/workspace/scripts/integration_check.py\", line 424, in main\n    run_isolated(client, api, rep)\n  File \"/workspace/scripts/integration_check.py\", line 317, in run_isolated\n    run_scenario_join_drain(client, api, jid_a, \"it-a-w1\", \"it-a-w2\", rep,\n  File \"/workspace/scripts/integration_check.py\", line 263, in run_scenario_join_drain\n    rc = wait_until(lambda: p1_handle.poll() if p1_handle.poll() is not None else None,\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/scripts/integration_check.py\", line 78, in wait_until\n    raise TimeoutError(f\"等待超时：{label}（last={last!r}）\")\nTimeoutError: 等待超时：w1 进程退出（last=0）\n"
+    }
+  ]
+}

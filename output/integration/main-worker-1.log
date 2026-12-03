@@ -1,0 +1,17 @@
+[worker worker-1] 已注册 api=http://127.0.0.1:8000 job=main pid=681 初始行延迟=40ms
+[worker worker-1] 已加载内置高程栅格 (512, 512)（epoch=1）
+[worker worker-1] ▶ 领取行带 #0：输出行 0..7 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #0 已提交（8×512 uint8） job_complete=False
+[worker worker-1] ▶ 领取行带 #1：输出行 8..15 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #1 已提交（8×512 uint8） job_complete=False
+[worker worker-1] ▶ 领取行带 #2：输出行 16..23 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #2 已提交（8×512 uint8） job_complete=False
+[worker worker-1] ▶ 领取行带 #3：输出行 24..31 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #3 已提交（8×512 uint8） job_complete=False
+[worker worker-1] ▶ 领取行带 #4：输出行 32..39 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #4 已提交（8×512 uint8） job_complete=False
+[worker worker-1] ▶ 领取行带 #5：输出行 40..47 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #5 已提交（8×512 uint8） job_complete=False
+[worker worker-1] ▶ 领取行带 #6：输出行 48..55 共 8 行，delay=40ms/行
+[worker worker-1] ✓ 行带 #6 已提交（8×512 uint8） job_complete=False
+[worker worker-1] 排空完成：手头无剩余行带，上报 drained 并退出
